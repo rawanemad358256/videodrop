@@ -161,6 +161,12 @@ input[type=url]:focus{border-color:var(--accent);box-shadow:0 0 0 4px rgba(108,9
 .bar{height:8px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:14px}
 .bar span{display:block;height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .3s ease}
 
+.note{
+  margin:8px 0 0;padding:9px 11px;border-radius:12px;font-size:13px;font-weight:600;
+  color:#8a4b00;background:rgba(255,171,64,.14);border:1px solid rgba(255,171,64,.38);
+}
+@media (prefers-color-scheme: dark){.note{color:#ffcf8a}}
+
 .error{
   margin:0;padding:14px 16px;border-radius:16px;font-size:14.5px;font-weight:600;
   color:var(--err);background:rgba(217,45,32,.08);border:1px solid rgba(217,45,32,.2);
@@ -222,6 +228,7 @@ footer .credit{margin-top:10px;font-size:12px;color:var(--muted);opacity:.85}
     </div>
     <div class="bar" id="bar"><span id="barfill"></span></div>
     <p id="status" class="muted status">Getting the link…</p>
+    <p id="note" class="note" hidden></p>
     <a id="dl" class="cta done" hidden download>Save video to phone</a>
   </section>
 
@@ -253,6 +260,7 @@ const rsub = document.getElementById('rsub');
 const thumbbox = document.getElementById('thumbbox');
 const barfill = document.getElementById('barfill');
 const statusEl = document.getElementById('status');
+const noteEl = document.getElementById('note');
 const dl = document.getElementById('dl');
 const errorEl = document.getElementById('error');
 
@@ -322,8 +330,17 @@ function render(job) {
   const bits = [];
   if (job.uploader) bits.push(job.uploader);
   if (job.duration) bits.push(fmtDuration(job.duration));
+  if (job.height) bits.push(`${job.height}p`);
   if (job.status === 'done' && job.size) bits.push(fmtSize(job.size));
   rsub.textContent = bits.join(' · ');
+
+  if (job.note) {
+    noteEl.textContent = job.note;
+    noteEl.hidden = false;
+  } else {
+    noteEl.hidden = true;
+    noteEl.textContent = '';
+  }
 
   barfill.style.width = `${job.progress || 0}%`;
 
@@ -395,6 +412,8 @@ form.addEventListener('submit', async (e) => {
   rsub.textContent = '';
   barfill.style.width = '0%';
   statusEl.textContent = 'Getting the link…';
+  noteEl.hidden = true;
+  noteEl.textContent = '';
   thumbbox.textContent = 'Video';
 
   try {
@@ -629,9 +648,6 @@ def base_opts(job_dir, quality, audio_only, job=None):
         opts["merge_output_format"] = "mp4"
     if COOKIES_PATH and Path(COOKIES_PATH).is_file():
         opts["cookiefile"] = COOKIES_PATH
-    if MAX_FILESIZE:
-        opts["max_filesize"] = MAX_FILESIZE
-
     def within_limits(info, *, incomplete=False):  # noqa: ARG001
         if MAX_DURATION:
             duration = info.get("duration")
@@ -639,16 +655,56 @@ def base_opts(job_dir, quality, audio_only, job=None):
                 if job is not None:
                     job["rejected"] = "too_long"
                 return f"video is longer than {MAX_DURATION} seconds"
-        if MAX_FILESIZE:
-            size = info.get("filesize") or info.get("filesize_approx")
-            if size and size > MAX_FILESIZE:
-                if job is not None:
-                    job["rejected"] = "too_big"
-                return "file is larger than the size limit"
         return None
 
     opts["match_filter"] = within_limits
     return opts
+
+
+def pick_format(info, quality, audio_only):
+    """Choose a concrete format for the requested quality.
+
+    Returns (selector, note, height, expected_bytes). The requested height is a cap:
+    a smaller stream is fine, a bigger one is only used when nothing fits, and then
+    the caller is told which quality it actually got.
+    """
+    if audio_only:
+        return "ba/b", "", None, None
+    if quality not in HEIGHTS:
+        return "bv*+ba/b", "", None, None
+
+    cap = HEIGHTS[quality]
+    videos = [f for f in info.get("formats") or []
+              if f.get("format_id") and (f.get("height") or 0) > 0
+              and f.get("vcodec") != "none"]
+    if not videos:
+        return f"bv*[height<={cap}]+ba/b[height<={cap}]/b", "", None, None
+
+    under = [f for f in videos if (f.get("height") or 0) <= cap]
+    if under:
+        chosen = max(under, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+        note = ""
+    else:
+        chosen = min(videos, key=lambda f: (f.get("height") or 10 ** 6, f.get("tbr") or 0))
+        got = chosen.get("height")
+        note = (f"{quality}p isn't available for this video, "
+                f"so this is {got}p." if got else
+                f"{quality}p isn't available for this video.")
+
+    fmt_id = chosen["format_id"]
+    height = chosen.get("height")
+    size = chosen.get("filesize") or chosen.get("filesize_approx")
+    if chosen.get("acodec") == "none":
+        selector = f"{fmt_id}+ba/{fmt_id}"
+        audio_size = min((a.get("filesize") or a.get("filesize_approx") or 0)
+                         for a in (info.get("formats") or [])
+                         if a.get("vcodec") in (None, "none") and a.get("acodec") not in (None, "none")) \
+            if any(a.get("vcodec") in (None, "none") for a in info.get("formats") or []) else 0
+        if size:
+            size = size + (audio_size or 0)
+    else:
+        selector = fmt_id
+    return selector, note, height, size
 
 
 def pick_output(job_dir, audio_only):
@@ -695,12 +751,29 @@ def run_job(job_id, url, quality, audio_only):
     with SEM:
         job["status"] = "starting"
         try:
-            opts = base_opts(job_dir, quality, audio_only, job)
-            opts["progress_hooks"] = [hook]
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True) or {}
+            probe_opts = base_opts(job_dir, quality, audio_only, job)
+            probe_opts.pop("progress_hooks", None)
+            with yt_dlp.YoutubeDL(probe_opts) as probe:
+                info = probe.extract_info(url, download=False) or {}
             if info.get("entries"):
                 info = info["entries"][0] or {}
+
+            selector, note, height, expected = pick_format(info, quality, audio_only)
+            job["title"] = info.get("title") or job.get("title") or ""
+            job["thumbnail"] = info.get("thumbnail") or job.get("thumbnail") or ""
+            job["uploader"] = info.get("uploader") or info.get("channel") or ""
+            job["duration"] = info.get("duration") or 0
+            job["height"] = height
+            job["note"] = note
+            if expected and MAX_FILESIZE and expected > MAX_FILESIZE:
+                job["rejected"] = "too_big"
+                raise ValueError("file too large")
+
+            opts = base_opts(job_dir, quality, audio_only, job)
+            opts["format"] = selector
+            opts["progress_hooks"] = [hook]
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.process_ie_result(info, download=True)
             path = pick_output(job_dir, audio_only)
             if path is None:
                 if job.get("rejected") == "too_long":
@@ -737,6 +810,8 @@ def public_job(job_id):
         "thumbnail": job.get("thumbnail") or "",
         "uploader": job.get("uploader") or "",
         "duration": job.get("duration") or 0,
+        "height": job.get("height") or 0,
+        "note": job.get("note") or "",
         "speed": job.get("speed") or "",
         "filename": job.get("filename") or "",
         "size": job.get("size") or 0,
