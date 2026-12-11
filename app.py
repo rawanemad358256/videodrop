@@ -32,7 +32,8 @@ APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()
 
 # Only these platforms are accepted. Anything else is refused before any request is made.
 ALLOWED_HOSTS = {
-    "youtube.com", "youtu.be", "youtube-nocookie.com",
+    "youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
+    "youtube-nocookie.com",
     "tiktok.com", "instagram.com",
     "facebook.com", "fb.watch",
     "x.com", "twitter.com",
@@ -45,6 +46,10 @@ ACTIVE_STATES = ("queued", "starting", "downloading", "processing")
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
 MAX_REDIRECTS = 5
+INTERSTITIAL_HOSTS = (
+    "consent.youtube.com", "consent.google.com",
+    "accounts.google.com", "accounts.youtube.com",
+)
 
 app = Flask(__name__)
 
@@ -504,18 +509,32 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def is_interstitial(host):
+    host = (host or "").lower().rstrip(".")
+    return any(host == h or host.endswith("." + h) for h in INTERSTITIAL_HOSTS)
+
+
 def validate_url(raw):
-    """Return (ok, final_url_or_reason). Every redirect hop is checked before it is fetched."""
+    """Return (ok, url_for_the_downloader_or_reason).
+
+    The pasted link must be on the allowlist, and every hop this function actually
+    fetches must resolve to a public IP. If the platform bounces to one of its own
+    consent / sign-in / bot-check pages, the original link is kept: those pages are
+    not videos, and the downloader must still receive a supported link.
+    """
     url = (raw or "").strip()
     if not url:
         return False, "bad_url"
     if not url.lower().startswith(("http://", "https://")):
         url = "https://" + url
+    original = url
+
+    problem = check_hop(original)
+    if problem:
+        return False, problem
+
     opener = urllib.request.build_opener(_NoRedirect)
-    for _ in range(MAX_REDIRECTS + 1):
-        problem = check_hop(url)
-        if problem:
-            return False, problem
+    for _ in range(MAX_REDIRECTS):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             with opener.open(req, timeout=8):
@@ -523,12 +542,19 @@ def validate_url(raw):
         except urllib.error.HTTPError as exc:
             location = exc.headers.get("Location") if exc.headers else None
             if exc.code in (301, 302, 303, 307, 308) and location:
-                url = urljoin(url, location)
+                target = urljoin(url, location)
+                next_host = urlparse(target).hostname
+                if is_interstitial(next_host) or not host_allowed(next_host):
+                    return True, original
+                problem = check_hop(target)
+                if problem:
+                    return True, original
+                url = target
                 continue
-            return True, url  # any other status is left for the downloader
-        except Exception:  # noqa: BLE001 - preflight is best effort
             return True, url
-    return False, "too_many_redirects"
+        except Exception:  # noqa: BLE001 - preflight is best effort
+            return True, original
+    return True, original
 
 
 # ---------------------------------------------------------------- download work
